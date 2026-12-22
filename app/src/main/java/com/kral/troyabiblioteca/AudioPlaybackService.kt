@@ -7,398 +7,574 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
+import android.os.Binder
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.MediaStore
+import android.speech.tts.TextToSpeech
+import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import java.io.File
+import java.util.Locale
 import kotlin.random.Random
 
-class AudioPlaybackService : Service() {
+class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
 
-    companion object {
-        const val CANAL_ID = "troya_audio_canal"
-        const val NOTIF_ID = 1042
-        const val EXTRA_ACCION = "accion"
-        const val EXTRA_ENCADENAR = "encadenar"
-        const val EXTRA_ALEATORIO = "aleatorio"
-        const val EXTRA_PERFIL_DSP = "perfil_dsp"
-        const val ACCION_ESTADO = "com.kral.troyabiblioteca.ESTADO_AUDIO"
-        const val EXTRA_MENSAJE = "mensaje"
+    inner class LocalBinder : Binder() {
+        fun getService(): AudioPlaybackService = this@AudioPlaybackService
     }
 
+    private val binder = LocalBinder()
+    private var mediaPlayer: MediaPlayer? = null
     private var mediaSession: MediaSessionCompat? = null
-    private var player: MediaPlayer? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var pendingTtsMessage: String? = null
+
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
-    private var loudness: LoudnessEnhancer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
 
-    private var cola: ArrayList<String> = arrayListOf()
-    private var indice = 0
-    private var encadenar = true
-    private var aleatorio = false
-    private var perfilDsp = "ATMOS_DSP"
+    private var playlist: MutableList<File> = mutableListOf()
+    private var currentIndex: Int = -1
+    private var isPlaying: Boolean = false
+    private var repeatOne: Boolean = false
+    private var shuffleEnabled: Boolean = false
+    private var chainEnabled: Boolean = true
+    private var profileIndex: Int = 0
+    private var seekSeconds: Int = 5
+    private var minDurationSec: Int = 0
+
+    private val profiles = listOf("Plano", "Graves", "Voces", "Atmos")
+    private val audioExtensions = setOf("mp3", "m4a", "aac", "wav", "ogg", "flac", "opus", "wma", "amr")
+
+    var onStateChanged: (() -> Unit)? = null
 
     override fun onCreate() {
         super.onCreate()
-        crearCanal()
-        adquirirWakeLock()
-        configurarMediaSession()
-        escanearAudiosLocales()
-        startForeground(NOTIF_ID, construirNotificacion("Listo. Pistas: ${cola.size}"))
+        loadPrefs()
+        createNotificationChannel()
+        initMediaSession()
+        acquireWakeLock()
+        tts = TextToSpeech(this, this)
+        startForeground(NOTIFICATION_ID, buildNotification())
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            tts?.language = Locale("es", "MX")
+            ttsReady = true
+            pendingTtsMessage?.let {
+                speak(it)
+                pendingTtsMessage = null
+            }
+        }
+    }
+
+    private fun speak(text: String) {
+        if (!ttsReady) {
+            pendingTtsMessage = text
+            return
+        }
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "troya_tts")
+    }
+
+    private fun loadPrefs() {
+        val prefs = getSharedPreferences("troya_prefs", Context.MODE_PRIVATE)
+        repeatOne = prefs.getBoolean("repeat_one", false)
+        shuffleEnabled = prefs.getBoolean("shuffle", false)
+        chainEnabled = prefs.getBoolean("chain", true)
+        profileIndex = prefs.getInt("profile_index", 0).coerceIn(0, profiles.lastIndex)
+        seekSeconds = prefs.getInt("seek_seconds", 5)
+        minDurationSec = prefs.getInt("min_duration_sec", 0)
+    }
+
+    private fun savePrefs() {
+        val prefs = getSharedPreferences("troya_prefs", Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean("repeat_one", repeatOne)
+            .putBoolean("shuffle", shuffleEnabled)
+            .putBoolean("chain", chainEnabled)
+            .putInt("profile_index", profileIndex)
+            .putInt("seek_seconds", seekSeconds)
+            .putInt("min_duration_sec", minDurationSec)
+            .apply()
+    }
+
+    fun scanAudios(announce: Boolean = true): Int {
+        val found = LinkedHashSet<File>()
+        val projection = arrayOf(MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.DURATION)
+        val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+            val dataIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+            val durIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+            while (cursor.moveToNext()) {
+                val path = cursor.getString(dataIdx) ?: continue
+                val durMs = cursor.getLong(durIdx)
+                val file = File(path)
+                val ext = file.extension.lowercase(Locale.ROOT)
+                if (file.exists() && ext in audioExtensions && matchesDuration(file, durMs)) {
+                    found.add(file)
+                }
+            }
+        }
+        if (found.isEmpty()) {
+            val root = Environment.getExternalStorageDirectory()
+            walkAudioFiles(root, found)
+        }
+        playlist = found.sortedBy { it.name.lowercase(Locale.ROOT) }.toMutableList()
+        if (playlist.isNotEmpty() && currentIndex !in playlist.indices) {
+            currentIndex = 0
+        }
+        if (announce) {
+            val msg = if (playlist.isEmpty()) {
+                "No se encontraron audios con el filtro actual."
+            } else {
+                "Escaneo completado. ${playlist.size} audios encontrados."
+            }
+            speak(msg)
+        }
+        notifyState()
+        return playlist.size
+    }
+
+    private fun walkAudioFiles(dir: File, out: MutableSet<File>) {
+        val list = dir.listFiles() ?: return
+        for (f in list) {
+            if (f.isDirectory) {
+                if (!f.name.startsWith(".")) walkAudioFiles(f, out)
+            } else {
+                val ext = f.extension.lowercase(Locale.ROOT)
+                if (ext in audioExtensions && matchesDuration(f, -1L)) {
+                    out.add(f)
+                }
+            }
+        }
+    }
+
+    private fun matchesDuration(file: File, knownMs: Long): Boolean {
+        if (minDurationSec <= 0) return true
+        val ms = if (knownMs > 0L) knownMs else readDurationMs(file)
+        if (ms <= 0L) return true
+        return (ms / 1000L) >= minDurationSec
+    }
+
+    private fun readDurationMs(file: File): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: -1L
+        } catch (_: Exception) {
+            -1L
+        } finally {
+            try { retriever.release() } catch (_: Exception) {}
+        }
+    }
+
+    fun getPlaylist(): List<File> = playlist.toList()
+    fun getCurrentFile(): File? = playlist.getOrNull(currentIndex)
+    fun isPlayingNow(): Boolean = isPlaying
+    fun getProfileName(): String = profiles[profileIndex]
+    fun getSeekSeconds(): Int = seekSeconds
+    fun getMinDurationSec(): Int = minDurationSec
+    fun isRepeatOne(): Boolean = repeatOne
+    fun isShuffleEnabled(): Boolean = shuffleEnabled
+    fun isChainEnabled(): Boolean = chainEnabled
+
+    fun togglePlayPause() {
+        if (isPlaying) {
+            pausePlayback()
+        } else {
+            if (mediaPlayer != null && currentIndex >= 0) {
+                mediaPlayer?.start()
+                isPlaying = true
+                updateMediaSessionState(PlaybackStateCompat.STATE_PLAYING)
+                updateNotification()
+                notifyState()
+            } else {
+                if (playlist.isEmpty()) scanAudios(announce = false)
+                if (playlist.isNotEmpty()) {
+                    if (currentIndex !in playlist.indices) currentIndex = 0
+                    playCurrent()
+                }
+            }
+        }
+    }
+
+    fun pausePlayback() {
+        mediaPlayer?.let { if (it.isPlaying) it.pause() }
+        isPlaying = false
+        updateMediaSessionState(PlaybackStateCompat.STATE_PAUSED)
+        updateNotification()
+        notifyState()
+    }
+
+    fun playCurrent() {
+        val file = getCurrentFile() ?: return
+        releaseEffects()
+        mediaPlayer?.release()
+        mediaPlayer = null
+
+        val mp = MediaPlayer().apply {
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .build()
+            )
+            setDataSource(file.absolutePath)
+            setOnPreparedListener { player ->
+                attachEffects(player.audioSessionId)
+                applyProfileLive()
+                player.start()
+                this@AudioPlaybackService.isPlaying = true
+                updateMediaMetadata(file)
+                updateMediaSessionState(PlaybackStateCompat.STATE_PLAYING)
+                updateNotification()
+                notifyState()
+            }
+            setOnCompletionListener { handleTrackCompleted() }
+            setOnErrorListener { _, _, _ ->
+                this@AudioPlaybackService.isPlaying = false
+                notifyState()
+                true
+            }
+            prepareAsync()
+        }
+        mediaPlayer = mp
+    }
+
+    private fun handleTrackCompleted() {
+        if (repeatOne) {
+            mediaPlayer?.seekTo(0)
+            mediaPlayer?.start()
+            return
+        }
+        if (shuffleEnabled && playlist.size > 1) {
+            var next = Random.nextInt(playlist.size)
+            if (next == currentIndex) next = (currentIndex + 1) % playlist.size
+            currentIndex = next
+            playCurrent()
+            return
+        }
+        if (chainEnabled && currentIndex + 1 < playlist.size) {
+            currentIndex += 1
+            playCurrent()
+        } else {
+            isPlaying = false
+            updateMediaSessionState(PlaybackStateCompat.STATE_PAUSED)
+            updateNotification()
+            notifyState()
+        }
+    }
+
+    fun nextTrack() {
+        if (playlist.isEmpty()) return
+        currentIndex = if (shuffleEnabled && playlist.size > 1) {
+            Random.nextInt(playlist.size)
+        } else {
+            (currentIndex + 1) % playlist.size
+        }
+        playCurrent()
+    }
+
+    fun previousTrack() {
+        if (playlist.isEmpty()) return
+        currentIndex = if (currentIndex - 1 < 0) playlist.lastIndex else currentIndex - 1
+        playCurrent()
+    }
+
+    fun seekForward() {
+        val mp = mediaPlayer ?: return
+        val target = (mp.currentPosition + seekSeconds * 1000).coerceAtMost(mp.duration)
+        mp.seekTo(target)
+        updateMediaSessionState(if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED)
+    }
+
+    fun seekBackward() {
+        val mp = mediaPlayer ?: return
+        val target = (mp.currentPosition - seekSeconds * 1000).coerceAtLeast(0)
+        mp.seekTo(target)
+        updateMediaSessionState(if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED)
+    }
+
+    fun cycleSeekSeconds(): Int {
+        val steps = listOf(5, 10, 15, 20, 30)
+        val idx = steps.indexOf(seekSeconds)
+        seekSeconds = steps[(idx + 1) % steps.size]
+        savePrefs()
+        speak("Salto de $seekSeconds segundos.")
+        notifyState()
+        return seekSeconds
+    }
+
+    fun cycleMinDuration(): Int {
+        val steps = listOf(0, 30, 60, 120)
+        val idx = steps.indexOf(minDurationSec)
+        minDurationSec = steps[(idx + 1) % steps.size]
+        savePrefs()
+        val label = if (minDurationSec == 0) "Ocultar cortos desactivado." else "Ocultar audios menores a $minDurationSec segundos."
+        speak(label)
+        scanAudios(announce = false)
+        return minDurationSec
+    }
+
+    fun toggleRepeatOne(): Boolean {
+        repeatOne = !repeatOne
+        savePrefs()
+        notifyState()
+        return repeatOne
+    }
+
+    fun toggleShuffle(): Boolean {
+        shuffleEnabled = !shuffleEnabled
+        savePrefs()
+        notifyState()
+        return shuffleEnabled
+    }
+
+    fun toggleChain(): Boolean {
+        chainEnabled = !chainEnabled
+        savePrefs()
+        notifyState()
+        return chainEnabled
+    }
+
+    fun cycleProfileLive(): String {
+        profileIndex = (profileIndex + 1) % profiles.size
+        savePrefs()
+        applyProfileLive()
+        notifyState()
+        return getProfileName()
+    }
+
+    private fun attachEffects(sessionId: Int) {
+        if (sessionId == 0) return
+        try {
+            equalizer = Equalizer(0, sessionId).apply { enabled = true }
+            bassBoost = BassBoost(0, sessionId).apply { enabled = true }
+            loudnessEnhancer = LoudnessEnhancer(sessionId).apply { enabled = true }
+        } catch (_: Exception) {}
+    }
+
+    private fun applyProfileLive() {
+        val eq = equalizer
+        val bb = bassBoost
+        val le = loudnessEnhancer
+        try {
+            when (profileIndex) {
+                0 -> {
+                    bb?.setStrength(0)
+                    le?.setTargetGain(0)
+                    eq?.let {
+                        for (i in 0 until it.numberOfBands) it.setBandLevel(i.toShort(), 0)
+                    }
+                }
+                1 -> {
+                    bb?.setStrength(750)
+                    le?.setTargetGain(300)
+                    eq?.let {
+                        val range = it.bandLevelRange
+                        val low = (range[0] * 0.65).toInt().toShort()
+                        it.setBandLevel(0, low)
+                        if (it.numberOfBands > 1) it.setBandLevel(1, (low / 2).toShort())
+                    }
+                }
+                2 -> {
+                    bb?.setStrength(100)
+                    le?.setTargetGain(500)
+                    eq?.let {
+                        val range = it.bandLevelRange
+                        val mid = (range[1] * 0.55).toInt().toShort()
+                        val midIdx = (it.numberOfBands / 2).coerceIn(0, it.numberOfBands - 1)
+                        it.setBandLevel(midIdx.toShort(), mid)
+                    }
+                }
+                else -> {
+                    bb?.setStrength(500)
+                    le?.setTargetGain(700)
+                    eq?.let {
+                        val range = it.bandLevelRange
+                        val edge = (range[1] * 0.45).toInt().toShort()
+                        it.setBandLevel(0, edge)
+                        val last = (it.numberOfBands - 1).coerceAtLeast(0)
+                        it.setBandLevel(last.toShort(), edge)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseEffects() {
+        try { equalizer?.release() } catch (_: Exception) {}
+        try { bassBoost?.release() } catch (_: Exception) {}
+        try { loudnessEnhancer?.release() } catch (_: Exception) {}
+        equalizer = null
+        bassBoost = null
+        loudnessEnhancer = null
+    }
+
+    fun deleteCurrentFile(): Boolean {
+        val file = getCurrentFile() ?: return false
+        val deleted = try { file.delete() } catch (_: Exception) { false }
+        if (deleted) {
+            playlist.removeAt(currentIndex)
+            if (playlist.isEmpty()) {
+                currentIndex = -1
+                pausePlayback()
+                releaseEffects()
+                mediaPlayer?.release()
+                mediaPlayer = null
+            } else {
+                currentIndex = currentIndex.coerceIn(0, playlist.lastIndex)
+                if (isPlaying) playCurrent() else notifyState()
+            }
+        }
+        return deleted
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent != null) {
-            encadenar = intent.getBooleanExtra(EXTRA_ENCADENAR, encadenar)
-            aleatorio = intent.getBooleanExtra(EXTRA_ALEATORIO, aleatorio)
-            val nuevoPerfil = intent.getStringExtra(EXTRA_PERFIL_DSP)
-            if (!nuevoPerfil.isNullOrBlank()) {
-                perfilDsp = nuevoPerfil
-                aplicarEfectosAudio()
-            }
-
-            when (intent.getStringExtra(EXTRA_ACCION)) {
-                "SCAN" -> {
-                    escanearAudiosLocales()
-                    notificarEstado("Escaneados ${cola.size} audios.")
-                }
-                "PLAY" -> reproducirActual()
-                "PAUSE" -> pausar()
-                "NEXT" -> siguientePista()
-                "PREV" -> anteriorPista()
-                "SEEK_FWD" -> saltarSegundos(10_000)
-                "SEEK_REW" -> saltarSegundos(-10_000)
-                "STOP" -> detenerServicio()
-            }
+        when (intent?.action) {
+            ACTION_TOGGLE -> togglePlayPause()
+            ACTION_NEXT -> nextTrack()
+            ACTION_PREV -> previousTrack()
+            ACTION_STOP -> stopServiceSelf()
         }
         return START_STICKY
     }
 
-    private fun escanearAudiosLocales() {
-        val encontrados = linkedSetOf<String>()
-        runCatching {
-            val proyeccion = arrayOf(MediaStore.Audio.Media.DATA)
-            val seleccion = "${MediaStore.Audio.Media.IS_MUSIC} != 0 OR ${MediaStore.Audio.Media.DATA} LIKE '%.mp3' OR ${MediaStore.Audio.Media.DATA} LIKE '%.m4a' OR ${MediaStore.Audio.Media.DATA} LIKE '%.wav' OR ${MediaStore.Audio.Media.DATA} LIKE '%.ogg'"
-            contentResolver.query(
-                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                proyeccion,
-                seleccion,
-                null,
-                "${MediaStore.Audio.Media.TITLE} ASC"
-            )?.use { cursor ->
-                val colData = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
-                while (cursor.moveToNext()) {
-                    val ruta = cursor.getString(colData)
-                    if (!ruta.isNullOrBlank() && File(ruta).exists()) {
-                        encontrados.add(ruta)
-                    }
-                }
-            }
-        }
-
-        if (encontrados.isEmpty()) {
-            val carpetas = listOf(
-                "/storage/emulated/0/Music",
-                "/storage/emulated/0/Download",
-                "/storage/emulated/0/Podcasts"
-            )
-            val extValidas = setOf("mp3", "m4a", "wav", "ogg", "flac", "opus")
-            for (carpeta in carpetas) {
-                val dir = File(carpeta)
-                if (dir.exists() && dir.isDirectory) {
-                    dir.walkTopDown().maxDepth(2).forEach { archivo ->
-                        if (archivo.isFile) {
-                            val ext = archivo.extension.lowercase()
-                            if (ext in extValidas) {
-                                encontrados.add(archivo.absolutePath)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        cola = ArrayList(encontrados.take(200))
-        indice = 0
-    }
-
-    private fun configurarMediaSession() {
-        mediaSession = MediaSessionCompat(this, "TroyaAudioSession").apply {
-            setFlags(
-                MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS or
-                    MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS
-            )
-            setCallback(object : MediaSessionCompat.Callback() {
-                override fun onPlay() = reproducirActual()
-                override fun onPause() = pausar()
-                override fun onSkipToNext() = siguientePista()
-                override fun onSkipToPrevious() = anteriorPista()
-            })
-            isActive = true
-        }
-        actualizarEstado(PlaybackStateCompat.STATE_PAUSED)
-    }
-
-    private fun reproducirActual() {
-        if (cola.isEmpty()) {
-            escanearAudiosLocales()
-        }
-        if (cola.isEmpty()) {
-            actualizarEstado(PlaybackStateCompat.STATE_STOPPED)
-            notificarEstado("No se encontraron audios locales para reproducir.")
-            return
-        }
-        if (indice !in cola.indices) indice = 0
-        val ruta = cola[indice]
-        val nombre = File(ruta).name
-
-        runCatching {
-            liberarEfectos()
-            player?.release()
-            player = MediaPlayer().apply {
-                setDataSource(ruta)
-                setOnPreparedListener { mp ->
-                    configurarEfectos(mp.audioSessionId)
-                    mp.start()
-                    actualizarEstado(PlaybackStateCompat.STATE_PLAYING)
-                    notificarEstado("Reproduciendo (${indice + 1}/${cola.size}): $nombre")
-                }
-                setOnCompletionListener {
-                    if (encadenar) {
-                        siguientePista()
-                    } else {
-                        actualizarEstado(PlaybackStateCompat.STATE_PAUSED)
-                        notificarEstado("Finalizado: $nombre")
-                    }
-                }
-                prepareAsync()
-            }
-        }.onFailure {
-            actualizarEstado(PlaybackStateCompat.STATE_PAUSED)
-            notificarEstado("Error al abrir: $nombre")
-        }
-    }
-
-    private fun configurarEfectos(audioSessionId: Int) {
-        if (audioSessionId == 0) return
-        runCatching {
-            equalizer = Equalizer(0, audioSessionId).apply { enabled = true }
-            bassBoost = BassBoost(0, audioSessionId).apply { enabled = true }
-            loudness = LoudnessEnhancer(audioSessionId).apply { enabled = true }
-            aplicarEfectosAudio()
-        }
-    }
-
-    private fun aplicarEfectosAudio() {
-        runCatching {
-            val eq = equalizer ?: return
-            val bandas = eq.numberOfBands.toInt()
-            val rango = eq.bandLevelRange
-            val minDb = rango[0].toInt()
-            val maxDb = rango[1].toInt()
-
-            when (perfilDsp) {
-                "ATMOS_DSP" -> {
-                    for (b in 0 until bandas) {
-                        val factor = when {
-                            b == 0 -> 0.85f
-                            b == bandas - 1 -> 0.75f
-                            b == bandas / 2 -> -0.15f
-                            else -> 0.35f
-                        }
-                        val nivel = (factor * maxDb).toInt().coerceIn(minDb, maxDb)
-                        eq.setBandLevel(b.toShort(), nivel.toShort())
-                    }
-                    bassBoost?.setStrength(750)
-                    loudness?.setTargetGain(900)
-                }
-                "GRAVES" -> {
-                    for (b in 0 until bandas) {
-                        val factor = if (b <= 1) 0.95f else 0.10f
-                        val nivel = (factor * maxDb).toInt().coerceIn(minDb, maxDb)
-                        eq.setBandLevel(b.toShort(), nivel.toShort())
-                    }
-                    bassBoost?.setStrength(950)
-                    loudness?.setTargetGain(700)
-                }
-                "VOCES" -> {
-                    for (b in 0 until bandas) {
-                        val factor = if (b in 1..(bandas - 2)) 0.65f else 0.0f
-                        val nivel = (factor * maxDb).toInt().coerceIn(minDb, maxDb)
-                        eq.setBandLevel(b.toShort(), nivel.toShort())
-                    }
-                    bassBoost?.setStrength(250)
-                    loudness?.setTargetGain(650)
-                }
-                else -> {
-                    for (b in 0 until bandas) {
-                        eq.setBandLevel(b.toShort(), 0)
-                    }
-                    bassBoost?.setStrength(0)
-                    loudness?.setTargetGain(0)
-                }
-            }
-        }
-    }
-
-    private fun liberarEfectos() {
-        runCatching { equalizer?.release() }
-        runCatching { bassBoost?.release() }
-        runCatching { loudness?.release() }
-        equalizer = null
-        bassBoost = null
-        loudness = null
-    }
-
-    private fun pausar() {
-        runCatching {
-            if (player?.isPlaying == true) {
-                player?.pause()
-            }
-        }
-        actualizarEstado(PlaybackStateCompat.STATE_PAUSED)
-        notificarEstado("Pausado")
-    }
-
-    private fun siguientePista() {
-        if (cola.isEmpty()) {
-            escanearAudiosLocales()
-            if (cola.isEmpty()) return
-        }
-        indice = if (aleatorio && cola.size > 1) {
-            Random.nextInt(cola.size)
-        } else {
-            (indice + 1) % cola.size
-        }
-        reproducirActual()
-    }
-
-    private fun anteriorPista() {
-        if (cola.isEmpty()) {
-            escanearAudiosLocales()
-            if (cola.isEmpty()) return
-        }
-        indice = if (indice - 1 < 0) cola.size - 1 else indice - 1
-        reproducirActual()
-    }
-
-    private fun saltarSegundos(deltaMs: Int) {
-        runCatching {
-            val mp = player ?: return
-            val destino = (mp.currentPosition + deltaMs).coerceIn(0, mp.duration)
-            mp.seekTo(destino)
-        }
-    }
-
-    private fun actualizarEstado(estado: Int) {
-        val state = PlaybackStateCompat.Builder()
-            .setActions(
-                PlaybackStateCompat.ACTION_PLAY or
-                    PlaybackStateCompat.ACTION_PAUSE or
-                    PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                    PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
-                    PlaybackStateCompat.ACTION_SEEK_TO
-            )
-            .setState(estado, player?.currentPosition?.toLong() ?: 0L, 1.0f)
-            .build()
-        mediaSession?.setPlaybackState(state)
-    }
-
-    private fun pendingAccion(accion: String, requestCode: Int): PendingIntent {
-        val intent = Intent(this, AudioPlaybackService::class.java).apply {
-            putExtra(EXTRA_ACCION, accion)
-        }
-        return PendingIntent.getService(
-            this,
-            requestCode,
-            intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-    }
-
-    private fun construirNotificacion(texto: String): Notification {
-        val intentApp = Intent(this, MainActivity::class.java)
-        val pendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            intentApp,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        return NotificationCompat.Builder(this, CANAL_ID)
-            .setContentTitle("Troya Biblioteca")
-            .setContentText(texto)
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentIntent(pendingIntent)
-            .addAction(android.R.drawable.ic_media_previous, "Anterior", pendingAccion("PREV", 11))
-            .addAction(android.R.drawable.ic_media_pause, "Pausar", pendingAccion("PAUSE", 12))
-            .addAction(android.R.drawable.ic_media_next, "Siguiente", pendingAccion("NEXT", 13))
-            .setOngoing(true)
-            .build()
-    }
-
-    private fun notificarEstado(texto: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, construirNotificacion(texto))
-        val broadcast = Intent(ACCION_ESTADO).apply {
-            putExtra(EXTRA_MENSAJE, texto)
-        }
-        sendBroadcast(broadcast)
-    }
-
-    private fun crearCanal() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val canal = NotificationChannel(
-                CANAL_ID,
-                "Reproduccion Troya Biblioteca",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(canal)
-        }
-    }
-
-    private fun adquirirWakeLock() {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TroyaBiblioteca:AudioLock").apply {
-            acquire(6 * 60 * 60 * 1000L)
-        }
-    }
-
-    private fun detenerServicio() {
-        liberarEfectos()
-        runCatching {
-            player?.stop()
-            player?.release()
-            player = null
-        }
-        mediaSession?.isActive = false
-        mediaSession?.release()
-        liberarWakeLock()
+    private fun stopServiceSelf() {
+        pausePlayback()
+        releaseEffects()
+        mediaPlayer?.release()
+        mediaPlayer = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun liberarWakeLock() {
-        runCatching {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
-            }
+    private fun initMediaSession() {
+        val session = MediaSessionCompat(this, "TroyaBibliotecaSession")
+        session.setCallback(object : MediaSessionCompat.Callback() {
+            override fun onPlay() = togglePlayPause()
+            override fun onPause() = pausePlayback()
+            override fun onSkipToNext() = nextTrack()
+            override fun onSkipToPrevious() = previousTrack()
+            override fun onStop() = stopServiceSelf()
+        })
+        session.isActive = true
+        mediaSession = session
+        updateMediaSessionState(PlaybackStateCompat.STATE_NONE)
+    }
+
+    private fun updateMediaMetadata(file: File) {
+        val meta = MediaMetadataCompat.Builder()
+            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, file.nameWithoutExtension)
+            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "Troya Biblioteca")
+            .build()
+        mediaSession?.setMetadata(meta)
+    }
+
+    private fun updateMediaSessionState(state: Int) {
+        val pos = mediaPlayer?.currentPosition?.toLong() ?: 0L
+        val actions = PlaybackStateCompat.ACTION_PLAY or
+            PlaybackStateCompat.ACTION_PAUSE or
+            PlaybackStateCompat.ACTION_PLAY_PAUSE or
+            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+            PlaybackStateCompat.ACTION_STOP
+        val pb = PlaybackStateCompat.Builder()
+            .setActions(actions)
+            .setState(state, pos, if (state == PlaybackStateCompat.STATE_PLAYING) 1.0f else 0.0f)
+            .build()
+        mediaSession?.setPlaybackState(pb)
+    }
+
+    private fun acquireWakeLock() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TroyaBiblioteca:WakeLock").apply {
+            acquire(12 * 60 * 60 * 1000L)
         }
     }
 
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(CHANNEL_ID, "Troya Biblioteca", NotificationManager.IMPORTANCE_LOW)
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val prevIntent = PendingIntent.getService(
+            this, 1, Intent(this, AudioPlaybackService::class.java).setAction(ACTION_PREV),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val toggleIntent = PendingIntent.getService(
+            this, 2, Intent(this, AudioPlaybackService::class.java).setAction(ACTION_TOGGLE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val nextIntent = PendingIntent.getService(
+            this, 3, Intent(this, AudioPlaybackService::class.java).setAction(ACTION_NEXT),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val title = getCurrentFile()?.nameWithoutExtension ?: "Listo para reproducir"
+        val toggleLabel = if (isPlaying) "Pausar" else "Reproducir"
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Troya Biblioteca")
+            .setContentText(title)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(openIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(isPlaying)
+            .addAction(android.R.drawable.ic_media_previous, "Anterior", prevIntent)
+            .addAction(android.R.drawable.ic_media_pause, toggleLabel, toggleIntent)
+            .addAction(android.R.drawable.ic_media_next, "Siguiente", nextIntent)
+            .build()
+    }
+
+    private fun updateNotification() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun notifyState() {
+        onStateChanged?.invoke()
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
     override fun onDestroy() {
-        detenerServicio()
+        releaseEffects()
+        mediaPlayer?.release()
+        mediaPlayer = null
+        mediaSession?.release()
+        tts?.stop()
+        tts?.shutdown()
+        wakeLock?.let { if (it.isHeld) it.release() }
         super.onDestroy()
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    companion object {
+        const val CHANNEL_ID = "troya_playback_channel"
+        const val NOTIFICATION_ID = 1001
+        const val ACTION_TOGGLE = "com.kral.troyabiblioteca.TOGGLE"
+        const val ACTION_NEXT = "com.kral.troyabiblioteca.NEXT"
+        const val ACTION_PREV = "com.kral.troyabiblioteca.PREV"
+        const val ACTION_STOP = "com.kral.troyabiblioteca.STOP"
+    }
 }
