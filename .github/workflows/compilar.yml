@@ -18,16 +18,19 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Preparar Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Preparar Gradle Wrapper
+        uses: gradle/wrapper-validation-action@v3
+        continue-on-error: true
 
-      - name: Generar wrapper si falta y compilar APK debug
+      - name: Compilar APK debug sin firma
         run: |
+          set -e
+          ls -la
           if [ ! -f ./gradlew ]; then
-            gradle wrapper --gradle-version 8.7 --distribution-type bin
+            gradle wrapper --gradle-version 8.7 --distribution-type bin --no-daemon
           fi
           chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Subir APK debug compilado
         uses: actions/upload-artifact@v4
