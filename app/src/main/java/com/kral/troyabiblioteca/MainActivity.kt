@@ -94,7 +94,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildUi() {
         val root = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#16222E"))
-            fillViewport = true
+            isFillViewport = true
         }
 
         val container = LinearLayout(this).apply {
