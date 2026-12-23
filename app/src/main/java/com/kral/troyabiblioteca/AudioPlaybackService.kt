@@ -4,9 +4,12 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.RecoverableSecurityException
 import android.app.Service
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.media.AudioAttributes
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
@@ -29,6 +32,12 @@ import java.util.Locale
 import kotlin.random.Random
 
 class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
+
+    sealed class DeleteResult {
+        data object Deleted : DeleteResult()
+        data class NeedsPermission(val intentSender: IntentSender, val path: String) : DeleteResult()
+        data class Failed(val reason: String) : DeleteResult()
+    }
 
     inner class LocalBinder : Binder() {
         fun getService(): AudioPlaybackService = this@AudioPlaybackService
@@ -113,7 +122,7 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
             .apply()
     }
 
-    fun scanAudios(announce: Boolean = true): Int {
+    fun scanAudios(announce: Boolean = true, autoPlay: Boolean = false): Int {
         val found = LinkedHashSet<File>()
         val projection = arrayOf(MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.DURATION)
         val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
@@ -147,14 +156,22 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
             }
             speak(msg)
         }
-        notifyState()
+        if (autoPlay && playlist.isNotEmpty()) {
+            playCurrent()
+        } else {
+            notifyState()
+        }
         return playlist.size
     }
 
-    fun loadVirtualPlaylist(name: String, paths: List<String>, startPlayback: Boolean = true): Int {
+    fun loadVirtualPlaylist(name: String, paths: List<String>, startPlayback: Boolean = false): Int {
         val files = paths.map { File(it) }.filter { it.exists() }
         if (files.isEmpty()) {
-            speak("La lista $name no tiene audios disponibles.")
+            activeListName = name
+            playlist = mutableListOf()
+            currentIndex = -1
+            pausePlayback()
+            notifyState()
             return 0
         }
         activeListName = name
@@ -166,6 +183,34 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
             notifyState()
         }
         return playlist.size
+    }
+
+    fun clearActiveListIfMatches(name: String) {
+        if (activeListName == name) {
+            scanAudios(announce = false, autoPlay = false)
+        }
+    }
+
+    fun removeFileFromActiveListIfMatches(listName: String, path: String) {
+        if (activeListName != listName) return
+        val currentPath = getCurrentFile()?.absolutePath
+        val removedCurrent = currentPath == path
+        playlist.removeAll { it.absolutePath == path }
+        if (playlist.isEmpty()) {
+            currentIndex = -1
+            pausePlayback()
+            releaseEffects()
+            mediaPlayer?.release()
+            mediaPlayer = null
+            notifyState()
+            return
+        }
+        currentIndex = currentIndex.coerceIn(0, playlist.lastIndex)
+        if (removedCurrent && isPlaying) {
+            playCurrent()
+        } else {
+            notifyState()
+        }
     }
 
     private fun walkAudioFiles(dir: File, out: MutableSet<File>) {
@@ -445,11 +490,50 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
         loudnessEnhancer = null
     }
 
-    fun deleteCurrentFile(): Boolean {
-        val file = getCurrentFile() ?: return false
+    fun deleteCurrentFile(): DeleteResult {
+        val file = getCurrentFile() ?: return DeleteResult.Failed("No hay audio seleccionado.")
+        val targetPath = file.absolutePath
+
+        if (mediaPlayer != null) {
+            try {
+                if (mediaPlayer?.isPlaying == true) mediaPlayer?.pause()
+                mediaPlayer?.reset()
+            } catch (_: Exception) {}
+        }
+
+        val mediaUri = findMediaStoreUri(targetPath)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mediaUri != null) {
+            val pi = MediaStore.createDeleteRequest(contentResolver, listOf(mediaUri))
+            return DeleteResult.NeedsPermission(pi.intentSender, targetPath)
+        }
+
+        if (mediaUri != null) {
+            try {
+                val rows = contentResolver.delete(mediaUri, null, null)
+                if (rows > 0) {
+                    finalizeFileDeletion(targetPath)
+                    return DeleteResult.Deleted
+                }
+            } catch (sec: SecurityException) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
+                    return DeleteResult.NeedsPermission(sec.userAction.actionIntent.intentSender, targetPath)
+                }
+            } catch (_: Exception) {}
+        }
+
         val deleted = try { file.delete() } catch (_: Exception) { false }
-        if (deleted) {
-            playlist.removeAt(currentIndex)
+        return if (deleted) {
+            finalizeFileDeletion(targetPath)
+            DeleteResult.Deleted
+        } else {
+            DeleteResult.Failed("Android bloqueó la eliminación del archivo.")
+        }
+    }
+
+    fun finalizeFileDeletion(targetPath: String) {
+        val idx = playlist.indexOfFirst { it.absolutePath == targetPath }
+        if (idx >= 0) {
+            playlist.removeAt(idx)
             if (playlist.isEmpty()) {
                 currentIndex = -1
                 pausePlayback()
@@ -457,11 +541,24 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
                 mediaPlayer?.release()
                 mediaPlayer = null
             } else {
-                currentIndex = currentIndex.coerceIn(0, playlist.lastIndex)
+                currentIndex = idx.coerceIn(0, playlist.lastIndex)
                 if (isPlaying) playCurrent() else notifyState()
             }
         }
-        return deleted
+        notifyState()
+    }
+
+    private fun findMediaStoreUri(path: String): android.net.Uri? {
+        val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(MediaStore.Audio.Media._ID)
+        val selection = "${MediaStore.Audio.Media.DATA} = ?"
+        contentResolver.query(collection, projection, selection, arrayOf(path), null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID))
+                return ContentUris.withAppendedId(collection, id)
+            }
+        }
+        return null
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
