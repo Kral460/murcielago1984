@@ -66,6 +66,9 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
     private var seekSeconds: Int = 5
     private var minDurationSec: Int = 0
 
+    private val sessionPositions = mutableMapOf<String, String>()
+    private val libraryKey = "__LIBRARY__"
+
     private val profiles = listOf("Plano", "Graves", "Voces", "Atmos")
     private val audioExtensions = setOf("mp3", "m4a", "aac", "wav", "ogg", "flac", "opus", "wma", "amr")
 
@@ -122,7 +125,21 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
             .apply()
     }
 
+    private fun rememberCurrentScopePosition() {
+        val currentPath = getCurrentFile()?.absolutePath ?: return
+        val key = activeListName ?: libraryKey
+        sessionPositions[key] = currentPath
+    }
+
+    private fun resolveIndexForScope(scopeKey: String, files: List<File>): Int {
+        if (files.isEmpty()) return -1
+        val savedPath = sessionPositions[scopeKey] ?: return 0
+        val idx = files.indexOfFirst { it.absolutePath == savedPath }
+        return if (idx >= 0) idx else 0
+    }
+
     fun scanAudios(announce: Boolean = true, autoPlay: Boolean = false): Int {
+        rememberCurrentScopePosition()
         val found = LinkedHashSet<File>()
         val projection = arrayOf(MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.DURATION)
         val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
@@ -145,9 +162,7 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
         activeListName = null
         playlist = found.sortedBy { it.name.lowercase(Locale.ROOT) }.toMutableList()
-        if (playlist.isNotEmpty() && currentIndex !in playlist.indices) {
-            currentIndex = 0
-        }
+        currentIndex = resolveIndexForScope(libraryKey, playlist)
         if (announce) {
             val msg = if (playlist.isEmpty()) {
                 "No se encontraron audios con el filtro actual."
@@ -165,18 +180,17 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
     }
 
     fun loadVirtualPlaylist(name: String, paths: List<String>, startPlayback: Boolean = false): Int {
+        rememberCurrentScopePosition()
         val files = paths.map { File(it) }.filter { it.exists() }
+        activeListName = name
+        playlist = files.toMutableList()
         if (files.isEmpty()) {
-            activeListName = name
-            playlist = mutableListOf()
             currentIndex = -1
             pausePlayback()
             notifyState()
             return 0
         }
-        activeListName = name
-        playlist = files.toMutableList()
-        currentIndex = 0
+        currentIndex = resolveIndexForScope(name, playlist)
         if (startPlayback) {
             playCurrent()
         } else {
@@ -186,15 +200,20 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
     }
 
     fun clearActiveListIfMatches(name: String) {
+        sessionPositions.remove(name)
         if (activeListName == name) {
             scanAudios(announce = false, autoPlay = false)
         }
     }
 
     fun removeFileFromActiveListIfMatches(listName: String, path: String) {
+        if (sessionPositions[listName] == path) {
+            sessionPositions.remove(listName)
+        }
         if (activeListName != listName) return
-        val currentPath = getCurrentFile()?.absolutePath
-        val removedCurrent = currentPath == path
+        val wasPlaying = isPlaying
+        val removedCurrent = getCurrentFile()?.absolutePath == path
+        val oldIndex = currentIndex
         playlist.removeAll { it.absolutePath == path }
         if (playlist.isEmpty()) {
             currentIndex = -1
@@ -205,8 +224,15 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
             notifyState()
             return
         }
-        currentIndex = currentIndex.coerceIn(0, playlist.lastIndex)
-        if (removedCurrent && isPlaying) {
+        currentIndex = if (removedCurrent) {
+            oldIndex.coerceIn(0, playlist.lastIndex)
+        } else {
+            playlist.indexOfFirst { it.absolutePath == sessionPositions[listName] }.let {
+                if (it >= 0) it else oldIndex.coerceIn(0, playlist.lastIndex)
+            }
+        }
+        rememberCurrentScopePosition()
+        if (removedCurrent && wasPlaying) {
             playCurrent()
         } else {
             notifyState()
@@ -261,19 +287,29 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
         if (isPlaying) {
             pausePlayback()
         } else {
-            if (mediaPlayer != null && currentIndex >= 0) {
-                mediaPlayer?.start()
-                isPlaying = true
-                updateMediaSessionState(PlaybackStateCompat.STATE_PLAYING)
-                updateNotification()
+            if (playlist.isEmpty()) scanAudios(announce = false)
+            if (playlist.isEmpty()) {
                 notifyState()
-            } else {
-                if (playlist.isEmpty()) scanAudios(announce = false)
-                if (playlist.isNotEmpty()) {
-                    if (currentIndex !in playlist.indices) currentIndex = 0
+                return
+            }
+            if (currentIndex !in playlist.indices) {
+                currentIndex = resolveIndexForScope(activeListName ?: libraryKey, playlist)
+            }
+            val mp = mediaPlayer
+            if (mp != null && currentIndex in playlist.indices) {
+                try {
+                    mp.start()
+                    isPlaying = true
+                    updateMediaSessionState(PlaybackStateCompat.STATE_PLAYING)
+                    updateNotification()
+                    notifyState()
+                    return
+                } catch (_: IllegalStateException) {
                     playCurrent()
+                    return
                 }
             }
+            playCurrent()
         }
     }
 
@@ -287,6 +323,7 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     fun playCurrent() {
         val file = getCurrentFile() ?: return
+        rememberCurrentScopePosition()
         releaseEffects()
         mediaPlayer?.release()
         mediaPlayer = null
@@ -493,20 +530,11 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
     fun deleteCurrentFile(): DeleteResult {
         val file = getCurrentFile() ?: return DeleteResult.Failed("No hay audio seleccionado.")
         val targetPath = file.absolutePath
-
-        if (mediaPlayer != null) {
-            try {
-                if (mediaPlayer?.isPlaying == true) mediaPlayer?.pause()
-                mediaPlayer?.reset()
-            } catch (_: Exception) {}
-        }
-
         val mediaUri = findMediaStoreUri(targetPath)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mediaUri != null) {
             val pi = MediaStore.createDeleteRequest(contentResolver, listOf(mediaUri))
             return DeleteResult.NeedsPermission(pi.intentSender, targetPath)
         }
-
         if (mediaUri != null) {
             try {
                 val rows = contentResolver.delete(mediaUri, null, null)
@@ -520,7 +548,6 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
                 }
             } catch (_: Exception) {}
         }
-
         val deleted = try { file.delete() } catch (_: Exception) { false }
         return if (deleted) {
             finalizeFileDeletion(targetPath)
@@ -532,6 +559,9 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     fun finalizeFileDeletion(targetPath: String) {
         val idx = playlist.indexOfFirst { it.absolutePath == targetPath }
+        val wasPlaying = isPlaying
+        val scopeKey = activeListName ?: libraryKey
+        sessionPositions.remove(scopeKey)
         if (idx >= 0) {
             playlist.removeAt(idx)
             if (playlist.isEmpty()) {
@@ -540,12 +570,22 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
                 releaseEffects()
                 mediaPlayer?.release()
                 mediaPlayer = null
-            } else {
-                currentIndex = idx.coerceIn(0, playlist.lastIndex)
-                if (isPlaying) playCurrent() else notifyState()
+                notifyState()
+                return
             }
+            currentIndex = idx.coerceIn(0, playlist.lastIndex)
+            rememberCurrentScopePosition()
+            if (wasPlaying) {
+                playCurrent()
+            } else {
+                releaseEffects()
+                mediaPlayer?.release()
+                mediaPlayer = null
+                notifyState()
+            }
+        } else {
+            notifyState()
         }
-        notifyState()
     }
 
     private fun findMediaStoreUri(path: String): android.net.Uri? {
