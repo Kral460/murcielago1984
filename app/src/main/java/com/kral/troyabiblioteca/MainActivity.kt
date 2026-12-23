@@ -15,12 +15,14 @@ import android.os.Bundle
 import android.os.IBinder
 import android.speech.RecognizerIntent
 import android.view.Gravity
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -36,6 +38,7 @@ class MainActivity : AppCompatActivity() {
     private var bound = false
     private var pendingDeleteStep = 0
     private var pendingDeletePath: String? = null
+    private var pendingSystemDeletePath: String? = null
 
     private lateinit var tvStatus: TextView
     private lateinit var btnVoiceTrack: Button
@@ -50,6 +53,22 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         service?.scanAudios(announce = false)
+        refreshUi()
+    }
+
+    private val deleteRequestLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val path = pendingSystemDeletePath
+        pendingSystemDeletePath = null
+        if (result.resultCode == RESULT_OK && path != null) {
+            service?.finalizeFileDeletion(path)
+            removePathFromAllLists(path)
+            Toast.makeText(this, "Audio eliminado", Toast.LENGTH_SHORT).show()
+            service?.speak("Audio eliminado.")
+        } else {
+            Toast.makeText(this, "Eliminación cancelada", Toast.LENGTH_SHORT).show()
+        }
         refreshUi()
     }
 
@@ -69,7 +88,7 @@ class MainActivity : AppCompatActivity() {
             service = local.getService()
             bound = true
             service?.onStateChanged = { runOnUiThread { refreshUi() } }
-            if (service?.getPlaylist()?.isEmpty() == true) {
+            if (service?.getPlaylist()?.isEmpty() == true && service?.getActiveListName() == null) {
                 service?.scanAudios(announce = false)
             }
             refreshUi()
@@ -179,10 +198,11 @@ class MainActivity : AppCompatActivity() {
         val activeList = s.getActiveListName()
 
         tvStatus.text = if (file != null) {
-            val scope = if (activeList != null) "Lista: $activeList · " else ""
+            val scope = if (activeList != null) "Lista: $activeList · " else "Biblioteca completa · "
             "$scope${file.nameWithoutExtension} · Perfil: ${s.getProfileName()}"
         } else {
-            "Sin audios cargados"
+            val scope = if (activeList != null) "Lista: $activeList (vacía)" else "Sin audios cargados"
+            scope
         }
 
         btnRewind.text = "Retroceder $seek s"
@@ -219,72 +239,192 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleDeleteClick() {
-        val file = service?.getCurrentFile() ?: return
+        val s = service ?: return
+        val file = s.getCurrentFile() ?: return
         if (pendingDeleteStep == 1 && pendingDeletePath == file.absolutePath) {
             pendingDeleteStep = 0
             pendingDeletePath = null
-            if (service?.deleteCurrentFile() == true) {
-                Toast.makeText(this, "Audio eliminado", Toast.LENGTH_SHORT).show()
+            when (val res = s.deleteCurrentFile()) {
+                is AudioPlaybackService.DeleteResult.Deleted -> {
+                    removePathFromAllLists(file.absolutePath)
+                    Toast.makeText(this, "Audio eliminado", Toast.LENGTH_SHORT).show()
+                    s.speak("Audio eliminado.")
+                    refreshUi()
+                }
+                is AudioPlaybackService.DeleteResult.NeedsPermission -> {
+                    pendingSystemDeletePath = res.path
+                    deleteRequestLauncher.launch(IntentSenderRequest.Builder(res.intentSender).build())
+                }
+                is AudioPlaybackService.DeleteResult.Failed -> {
+                    Toast.makeText(this, res.reason, Toast.LENGTH_LONG).show()
+                    s.speak(res.reason)
+                }
             }
-            refreshUi()
         } else {
             pendingDeleteStep = 1
             pendingDeletePath = file.absolutePath
-            Toast.makeText(
-                this,
-                "Doble confirmación: pulsa Eliminar otra vez para borrar ${file.nameWithoutExtension}",
-                Toast.LENGTH_LONG
-            ).show()
+            val msg = "Doble confirmación: pulsa Eliminar otra vez para borrar ${file.nameWithoutExtension}"
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            s.speak(msg)
         }
     }
 
     private fun showVirtualListsMenu() {
         val currentFile = service?.getCurrentFile()
+        val activeList = service?.getActiveListName()
         val lists = loadVirtualLists()
         val listNames = lists.keys.sorted()
 
-        val actions = mutableListOf(
+        val activeLabel = if (activeList != null) "Lista: $activeList" else "Biblioteca completa"
+        val items = mutableListOf(
+            "Biblioteca completa (actual: $activeLabel)",
             "Crear nueva lista",
-            "Agregar audio actual a una lista",
-            "Reproducir una lista"
+            "Agregar canción actual a una lista"
         )
         listNames.forEach { name ->
             val count = lists[name]?.size ?: 0
-            actions.add("Lista: $name ($count audios)")
+            val mark = if (activeList == name) " [Activa]" else ""
+            items.add("$name ($count audios)$mark")
         }
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Listas virtuales")
-            .setItems(actions.toTypedArray()) { _, which ->
-                when {
-                    which == 0 -> promptNewVirtualList(currentFile)
-                    which == 1 -> promptSelectListToAdd(currentFile, listNames)
-                    which == 2 -> promptSelectListToPlay(lists, listNames)
-                    else -> {
-                        val name = listNames[which - 3]
-                        showSingleListActions(name, lists[name].orEmpty(), currentFile)
+            .setItems(items.toTypedArray()) { _, _ -> }
+            .create()
+
+        dialog.setOnShowListener { dlg ->
+            val alert = dlg as AlertDialog
+            val lv = alert.listView ?: return@setOnShowListener
+            lv.setOnItemClickListener { _, _, position, _ ->
+                when (position) {
+                    0 -> {
+                        alert.dismiss()
+                        service?.scanAudios(announce = true, autoPlay = true)
+                        Toast.makeText(this, "Cargando biblioteca completa", Toast.LENGTH_SHORT).show()
+                        refreshUi()
                     }
+                    1 -> {
+                        alert.dismiss()
+                        promptNewVirtualList(currentFile)
+                    }
+                    2 -> {
+                        alert.dismiss()
+                        promptSelectListToAdd(currentFile, listNames)
+                    }
+                    else -> {
+                        val name = listNames[position - 3]
+                        alert.dismiss()
+                        openVirtualListDirect(name)
+                    }
+                }
+            }
+            lv.setOnItemLongClickListener { _, _, position, _ ->
+                if (position >= 3) {
+                    val name = listNames[position - 3]
+                    alert.dismiss()
+                    confirmDeleteVirtualList(name)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun openVirtualListDirect(name: String) {
+        val lists = loadVirtualLists()
+        val paths = lists[name].orEmpty()
+        val loaded = service?.loadVirtualPlaylist(name, paths, startPlayback = true) ?: 0
+        if (loaded > 0) {
+            service?.speak("Lista $name cargada con $loaded audios.")
+        } else {
+            service?.speak("Lista $name vacía.")
+        }
+        refreshUi()
+        showVirtualListTracksDialog(name)
+    }
+
+    private fun showVirtualListTracksDialog(name: String) {
+        val lists = loadVirtualLists()
+        val paths = lists[name].orEmpty()
+        val labels = if (paths.isEmpty()) {
+            listOf("Lista vacía. Mantén pulsada la lista en el menú para eliminarla.")
+        } else {
+            paths.mapIndexed { idx, p -> "${idx + 1}. ${File(p).nameWithoutExtension}" }
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("$name (${paths.size} audios)")
+            .setItems(labels.toTypedArray()) { _, _ -> }
+            .setPositiveButton("Eliminar lista") { _, _ -> confirmDeleteVirtualList(name) }
+            .setNegativeButton("Cerrar", null)
+            .create()
+
+        dialog.setOnShowListener { dlg ->
+            val alert = dlg as AlertDialog
+            val lv = alert.listView ?: return@setOnShowListener
+            if (paths.isNotEmpty()) {
+                lv.setOnItemClickListener { _, _, position, _ ->
+                    showTrackOptionsForList(name, paths[position], alert)
+                }
+                lv.setOnItemLongClickListener { _, _, position, _ ->
+                    confirmRemoveTrackFromList(name, paths[position], alert)
+                    true
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showTrackOptionsForList(listName: String, path: String, parentDialog: AlertDialog) {
+        val fileName = File(path).nameWithoutExtension
+        val actions = arrayOf("Quitar de esta lista")
+        AlertDialog.Builder(this)
+            .setTitle(fileName)
+            .setItems(actions) { _, which ->
+                if (which == 0) {
+                    confirmRemoveTrackFromList(listName, path, parentDialog)
                 }
             }
             .show()
     }
 
-    private fun showSingleListActions(name: String, paths: List<String>, currentFile: File?) {
-        val items = arrayOf(
-            "Reproducir lista $name",
-            "Agregar audio actual a $name"
-        )
+    private fun confirmRemoveTrackFromList(listName: String, path: String, parentDialog: AlertDialog) {
+        val fileName = File(path).nameWithoutExtension
         AlertDialog.Builder(this)
-            .setTitle("$name (${paths.size} audios)")
-            .setItems(items) { _, which ->
-                if (which == 0) {
-                    playVirtualList(name, paths)
-                } else if (currentFile != null) {
-                    addFileToVirtualList(name, currentFile.absolutePath)
-                    Toast.makeText(this, "Agregado a $name", Toast.LENGTH_SHORT).show()
-                    showVirtualListsMenu()
-                }
+            .setTitle("Quitar de la lista")
+            .setMessage("Quitar \"$fileName\" de \"$listName\"? No se borrará del dispositivo ni de la biblioteca.")
+            .setPositiveButton("Quitar") { _, _ ->
+                val map = loadVirtualLists()
+                map[listName]?.removeAll { it == path }
+                saveVirtualLists(map)
+                service?.removeFileFromActiveListIfMatches(listName, path)
+                service?.speak("Quitado de $listName.")
+                Toast.makeText(this, "Quitado de $listName", Toast.LENGTH_SHORT).show()
+                parentDialog.dismiss()
+                refreshUi()
+                showVirtualListTracksDialog(listName)
             }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun confirmDeleteVirtualList(name: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Eliminar lista")
+            .setMessage("Eliminar la lista \"$name\"? No se borrarán los archivos del dispositivo ni de la biblioteca.")
+            .setPositiveButton("Eliminar") { _, _ ->
+                val map = loadVirtualLists()
+                map.remove(name)
+                saveVirtualLists(map)
+                service?.clearActiveListIfMatches(name)
+                service?.speak("Lista $name eliminada.")
+                Toast.makeText(this, "Lista $name eliminada", Toast.LENGTH_SHORT).show()
+                refreshUi()
+                showVirtualListsMenu()
+            }
+            .setNegativeButton("Cancelar", null)
             .show()
     }
 
@@ -298,42 +438,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         AlertDialog.Builder(this)
-            .setTitle("Agregar a cuál lista")
+            .setTitle("Agregar canción actual a")
             .setItems(listNames.toTypedArray()) { _, which ->
                 val name = listNames[which]
                 addFileToVirtualList(name, currentFile.absolutePath)
-                Toast.makeText(this, "Agregado a $name", Toast.LENGTH_SHORT).show()
                 showVirtualListsMenu()
             }
             .show()
-    }
-
-    private fun promptSelectListToPlay(
-        lists: MutableMap<String, MutableList<String>>,
-        listNames: List<String>
-    ) {
-        if (listNames.isEmpty()) {
-            Toast.makeText(this, "No hay listas creadas", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val labels = listNames.map { "$it (${lists[it]?.size ?: 0} audios)" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Reproducir lista")
-            .setItems(labels) { _, which ->
-                val name = listNames[which]
-                playVirtualList(name, lists[name].orEmpty())
-            }
-            .show()
-    }
-
-    private fun playVirtualList(name: String, paths: List<String>) {
-        val loaded = service?.loadVirtualPlaylist(name, paths, startPlayback = true) ?: 0
-        if (loaded > 0) {
-            Toast.makeText(this, "Reproduciendo lista $name ($loaded audios)", Toast.LENGTH_SHORT).show()
-            refreshUi()
-        } else {
-            Toast.makeText(this, "La lista $name está vacía", Toast.LENGTH_SHORT).show()
-        }
     }
 
     private fun promptNewVirtualList(currentFile: File?) {
@@ -341,7 +452,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Crear nueva lista")
             .setView(input)
-            .setPositiveButton("Guardar") { _, _ ->
+            .setPositiveButton("Crear") { _, _ ->
                 val name = input.text.toString().trim()
                 if (name.isNotEmpty()) {
                     val map = loadVirtualLists()
@@ -349,8 +460,9 @@ class MainActivity : AppCompatActivity() {
                     saveVirtualLists(map)
                     if (currentFile != null) {
                         addFileToVirtualList(name, currentFile.absolutePath)
+                    } else {
+                        Toast.makeText(this, "Lista $name creada", Toast.LENGTH_SHORT).show()
                     }
-                    Toast.makeText(this, "Lista $name actualizada", Toast.LENGTH_SHORT).show()
                     showVirtualListsMenu()
                 }
             }
@@ -384,8 +496,30 @@ class MainActivity : AppCompatActivity() {
     private fun addFileToVirtualList(name: String, path: String) {
         val map = loadVirtualLists()
         val list = map.getOrPut(name) { mutableListOf() }
-        if (!list.contains(path)) list.add(path)
+        val normalized = File(path).absolutePath
+        if (list.any { File(it).absolutePath == normalized }) {
+            val msg = "Esta canción ya existe en $name."
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            service?.speak(msg)
+            return
+        }
+        list.add(normalized)
         saveVirtualLists(map)
+        val msg = "Agregado a $name."
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        service?.speak(msg)
+    }
+
+    private fun removePathFromAllLists(path: String) {
+        val normalized = File(path).absolutePath
+        val map = loadVirtualLists()
+        var changed = false
+        map.values.forEach { list ->
+            if (list.removeAll { File(it).absolutePath == normalized }) {
+                changed = true
+            }
+        }
+        if (changed) saveVirtualLists(map)
     }
 
     private fun showMoreOptionsDialog() {
@@ -410,70 +544,63 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        val builder = AlertDialog.Builder(this).setTitle("Más opciones")
-        var dialog: AlertDialog? = null
+        val items = buildOptions().toMutableList()
+        val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, items)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Más opciones")
+            .setAdapter(adapter, null)
+            .create()
 
-        fun refreshDialogItems(dlg: AlertDialog) {
-            val lv = dlg.listView ?: return
-            val updated = buildOptions()
-            val adapter = android.widget.ArrayAdapter(
-                this,
-                android.R.layout.simple_list_item_1,
-                updated
-            )
-            lv.adapter = adapter
-        }
-
-        builder.setItems(buildOptions()) { _, _ -> }
-        dialog = builder.create().apply {
-            setOnShowListener { dlg ->
-                val alert = dlg as AlertDialog
-                alert.listView?.setOnItemClickListener { _, _, position, _ ->
-                    when (position) {
-                        0 -> s.scanAudios(announce = true)
-                        1 -> {
-                            val on = s.toggleRepeatOne()
-                            s.speak(if (on) "Repetir pista activado." else "Repetir pista desactivado.")
-                        }
-                        2 -> {
-                            val on = s.toggleShuffle()
-                            s.speak(if (on) "Aleatorio activado." else "Aleatorio desactivado.")
-                        }
-                        3 -> {
-                            val on = s.toggleChain()
-                            s.speak(if (on) "Encadenar activado." else "Encadenar desactivado.")
-                        }
-                        4 -> {
-                            dismiss()
-                            shareCurrentAudio()
-                            return@setOnItemClickListener
-                        }
-                        5 -> {
-                            val profile = s.cycleProfileLive()
-                            s.speak("Perfil $profile.")
-                        }
-                        6 -> s.cycleSeekSeconds()
-                        7 -> s.cycleMinDuration()
-                        8 -> {
-                            startService(
-                                Intent(this@MainActivity, AudioPlaybackService::class.java)
-                                    .setAction(AudioPlaybackService.ACTION_STOP)
-                            )
-                            dismiss()
-                            finish()
-                            return@setOnItemClickListener
-                        }
-                        9 -> {
-                            dismiss()
-                            return@setOnItemClickListener
-                        }
+        dialog.setOnShowListener { dlg ->
+            val alert = dlg as AlertDialog
+            alert.listView?.setOnItemClickListener { _, _, position, _ ->
+                when (position) {
+                    0 -> s.scanAudios(announce = true)
+                    1 -> {
+                        val on = s.toggleRepeatOne()
+                        s.speak(if (on) "Repetir pista activado." else "Repetir pista desactivado.")
                     }
-                    refreshUi()
-                    refreshDialogItems(alert)
+                    2 -> {
+                        val on = s.toggleShuffle()
+                        s.speak(if (on) "Aleatorio activado." else "Aleatorio desactivado.")
+                    }
+                    3 -> {
+                        val on = s.toggleChain()
+                        s.speak(if (on) "Encadenar activado." else "Encadenar desactivado.")
+                    }
+                    4 -> {
+                        alert.dismiss()
+                        shareCurrentAudio()
+                        return@setOnItemClickListener
+                    }
+                    5 -> {
+                        val profile = s.cycleProfileLive()
+                        s.speak("Perfil $profile.")
+                    }
+                    6 -> s.cycleSeekSeconds()
+                    7 -> s.cycleMinDuration()
+                    8 -> {
+                        startService(
+                            Intent(this@MainActivity, AudioPlaybackService::class.java)
+                                .setAction(AudioPlaybackService.ACTION_STOP)
+                        )
+                        alert.dismiss()
+                        finish()
+                        return@setOnItemClickListener
+                    }
+                    9 -> {
+                        alert.dismiss()
+                        return@setOnItemClickListener
+                    }
                 }
+                val updated = buildOptions()
+                items.clear()
+                items.addAll(updated)
+                adapter.notifyDataSetChanged()
+                refreshUi()
             }
-            show()
         }
+        dialog.show()
     }
 
     private fun shareCurrentAudio() {
