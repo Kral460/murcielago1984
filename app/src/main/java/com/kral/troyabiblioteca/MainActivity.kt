@@ -456,7 +456,7 @@ class MainActivity : AppCompatActivity() {
                         7 -> s.cycleMinDuration()
                         8 -> {
                             startService(
-                                Intent(this, AudioPlaybackService::class.java)
+                                Intent(this@MainActivity, AudioPlaybackService::class.java)
                                     .setAction(AudioPlaybackService.ACTION_STOP)
                             )
                             dismiss()
