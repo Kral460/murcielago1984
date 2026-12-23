@@ -129,7 +129,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { service?.seekForward() }
         }
         btnAddList = makeButton("Agregar a lista", "#243444").apply {
-            setOnClickListener { showVirtualListsDialog() }
+            setOnClickListener { showVirtualListsMenu() }
         }
         btnMore = makeButton("Más opciones", "#243444").apply {
             setOnClickListener { showMoreOptionsDialog() }
@@ -176,9 +176,11 @@ class MainActivity : AppCompatActivity() {
         val file = s.getCurrentFile()
         val seek = s.getSeekSeconds()
         val isPlaying = s.isPlayingNow()
+        val activeList = s.getActiveListName()
 
         tvStatus.text = if (file != null) {
-            "${file.nameWithoutExtension} · Perfil: ${s.getProfileName()}"
+            val scope = if (activeList != null) "Lista: $activeList · " else ""
+            "$scope${file.nameWithoutExtension} · Perfil: ${s.getProfileName()}"
         } else {
             "Sin audios cargados"
         }
@@ -236,24 +238,102 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showVirtualListsDialog() {
+    private fun showVirtualListsMenu() {
         val currentFile = service?.getCurrentFile()
         val lists = loadVirtualLists()
-        val items = mutableListOf("Crear nueva lista")
-        items.addAll(lists.keys)
+        val listNames = lists.keys.sorted()
+
+        val actions = mutableListOf(
+            "Crear nueva lista",
+            "Agregar audio actual a una lista",
+            "Reproducir una lista"
+        )
+        listNames.forEach { name ->
+            val count = lists[name]?.size ?: 0
+            actions.add("Lista: $name ($count audios)")
+        }
 
         AlertDialog.Builder(this)
             .setTitle("Listas virtuales")
-            .setItems(items.toTypedArray()) { _, which ->
-                if (which == 0) {
-                    promptNewVirtualList(currentFile)
-                } else {
-                    val name = items[which]
-                    currentFile?.let { addFileToVirtualList(name, it.absolutePath) }
-                    Toast.makeText(this, "Agregado a $name", Toast.LENGTH_SHORT).show()
+            .setItems(actions.toTypedArray()) { _, which ->
+                when {
+                    which == 0 -> promptNewVirtualList(currentFile)
+                    which == 1 -> promptSelectListToAdd(currentFile, listNames)
+                    which == 2 -> promptSelectListToPlay(lists, listNames)
+                    else -> {
+                        val name = listNames[which - 3]
+                        showSingleListActions(name, lists[name].orEmpty(), currentFile)
+                    }
                 }
             }
             .show()
+    }
+
+    private fun showSingleListActions(name: String, paths: List<String>, currentFile: File?) {
+        val items = arrayOf(
+            "Reproducir lista $name",
+            "Agregar audio actual a $name"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("$name (${paths.size} audios)")
+            .setItems(items) { _, which ->
+                if (which == 0) {
+                    playVirtualList(name, paths)
+                } else if (currentFile != null) {
+                    addFileToVirtualList(name, currentFile.absolutePath)
+                    Toast.makeText(this, "Agregado a $name", Toast.LENGTH_SHORT).show()
+                    showVirtualListsMenu()
+                }
+            }
+            .show()
+    }
+
+    private fun promptSelectListToAdd(currentFile: File?, listNames: List<String>) {
+        if (currentFile == null) {
+            Toast.makeText(this, "No hay audio actual seleccionado", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (listNames.isEmpty()) {
+            promptNewVirtualList(currentFile)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Agregar a cuál lista")
+            .setItems(listNames.toTypedArray()) { _, which ->
+                val name = listNames[which]
+                addFileToVirtualList(name, currentFile.absolutePath)
+                Toast.makeText(this, "Agregado a $name", Toast.LENGTH_SHORT).show()
+                showVirtualListsMenu()
+            }
+            .show()
+    }
+
+    private fun promptSelectListToPlay(
+        lists: MutableMap<String, MutableList<String>>,
+        listNames: List<String>
+    ) {
+        if (listNames.isEmpty()) {
+            Toast.makeText(this, "No hay listas creadas", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = listNames.map { "$it (${lists[it]?.size ?: 0} audios)" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Reproducir lista")
+            .setItems(labels) { _, which ->
+                val name = listNames[which]
+                playVirtualList(name, lists[name].orEmpty())
+            }
+            .show()
+    }
+
+    private fun playVirtualList(name: String, paths: List<String>) {
+        val loaded = service?.loadVirtualPlaylist(name, paths, startPlayback = true) ?: 0
+        if (loaded > 0) {
+            Toast.makeText(this, "Reproduciendo lista $name ($loaded audios)", Toast.LENGTH_SHORT).show()
+            refreshUi()
+        } else {
+            Toast.makeText(this, "La lista $name está vacía", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun promptNewVirtualList(currentFile: File?) {
@@ -264,8 +344,14 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Guardar") { _, _ ->
                 val name = input.text.toString().trim()
                 if (name.isNotEmpty()) {
-                    currentFile?.let { addFileToVirtualList(name, it.absolutePath) }
-                    Toast.makeText(this, "Lista $name creada", Toast.LENGTH_SHORT).show()
+                    val map = loadVirtualLists()
+                    map.putIfAbsent(name, mutableListOf())
+                    saveVirtualLists(map)
+                    if (currentFile != null) {
+                        addFileToVirtualList(name, currentFile.absolutePath)
+                    }
+                    Toast.makeText(this, "Lista $name actualizada", Toast.LENGTH_SHORT).show()
+                    showVirtualListsMenu()
                 }
             }
             .setNegativeButton("Cancelar", null)
@@ -288,70 +374,130 @@ class MainActivity : AppCompatActivity() {
         return map
     }
 
-    private fun addFileToVirtualList(name: String, path: String) {
-        val map = loadVirtualLists()
-        val list = map.getOrPut(name) { mutableListOf() }
-        if (!list.contains(path)) list.add(path)
+    private fun saveVirtualLists(map: Map<String, List<String>>) {
         val obj = JSONObject()
         map.forEach { (k, v) -> obj.put(k, JSONArray(v)) }
         getSharedPreferences("troya_lists", Context.MODE_PRIVATE)
             .edit().putString("lists_json", obj.toString()).apply()
     }
 
+    private fun addFileToVirtualList(name: String, path: String) {
+        val map = loadVirtualLists()
+        val list = map.getOrPut(name) { mutableListOf() }
+        if (!list.contains(path)) list.add(path)
+        saveVirtualLists(map)
+    }
+
     private fun showMoreOptionsDialog() {
         val s = service ?: return
-        val repeatLabel = if (s.isRepeatOne()) "Activado" else "Desactivado"
-        val shuffleLabel = if (s.isShuffleEnabled()) "Activado" else "Desactivado"
-        val chainLabel = if (s.isChainEnabled()) "Activado" else "Desactivado"
-        val shortLabel = if (s.getMinDurationSec() == 0) "Off" else "${s.getMinDurationSec()} s"
 
-        val options = arrayOf(
-            "Escanear audios",
-            "Repetir pista: $repeatLabel",
-            "Aleatorio: $shuffleLabel",
-            "Encadenar: $chainLabel",
-            "Compartir audio",
-            "Perfil de audio: ${s.getProfileName()}",
-            "Salto: ${s.getSeekSeconds()} s",
-            "Ocultar cortos: $shortLabel",
-            "Detener servicio"
-        )
+        fun buildOptions(): Array<String> {
+            val repeatLabel = if (s.isRepeatOne()) "Activado" else "Desactivado"
+            val shuffleLabel = if (s.isShuffleEnabled()) "Activado" else "Desactivado"
+            val chainLabel = if (s.isChainEnabled()) "Activado" else "Desactivado"
+            val shortLabel = if (s.getMinDurationSec() == 0) "Off" else "${s.getMinDurationSec()} s"
+            return arrayOf(
+                "Escanear audios",
+                "Repetir pista: $repeatLabel",
+                "Aleatorio: $shuffleLabel",
+                "Encadenar: $chainLabel",
+                "Compartir audio",
+                "Perfil de audio: ${s.getProfileName()}",
+                "Salto: ${s.getSeekSeconds()} s",
+                "Ocultar cortos: $shortLabel",
+                "Detener servicio",
+                "Volver"
+            )
+        }
 
-        AlertDialog.Builder(this)
-            .setTitle("Más opciones")
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> s.scanAudios(announce = true)
-                    1 -> s.toggleRepeatOne()
-                    2 -> s.toggleShuffle()
-                    3 -> s.toggleChain()
-                    4 -> shareCurrentAudio()
-                    5 -> s.cycleProfileLive()
-                    6 -> s.cycleSeekSeconds()
-                    7 -> s.cycleMinDuration()
-                    8 -> {
-                        startService(Intent(this, AudioPlaybackService::class.java).setAction(AudioPlaybackService.ACTION_STOP))
-                        finish()
+        val builder = AlertDialog.Builder(this).setTitle("Más opciones")
+        var dialog: AlertDialog? = null
+
+        fun refreshDialogItems(dlg: AlertDialog) {
+            val lv = dlg.listView ?: return
+            val updated = buildOptions()
+            val adapter = android.widget.ArrayAdapter(
+                this,
+                android.R.layout.simple_list_item_1,
+                updated
+            )
+            lv.adapter = adapter
+        }
+
+        builder.setItems(buildOptions()) { _, _ -> }
+        dialog = builder.create().apply {
+            setOnShowListener { dlg ->
+                val alert = dlg as AlertDialog
+                alert.listView?.setOnItemClickListener { _, _, position, _ ->
+                    when (position) {
+                        0 -> s.scanAudios(announce = true)
+                        1 -> {
+                            val on = s.toggleRepeatOne()
+                            s.speak(if (on) "Repetir pista activado." else "Repetir pista desactivado.")
+                        }
+                        2 -> {
+                            val on = s.toggleShuffle()
+                            s.speak(if (on) "Aleatorio activado." else "Aleatorio desactivado.")
+                        }
+                        3 -> {
+                            val on = s.toggleChain()
+                            s.speak(if (on) "Encadenar activado." else "Encadenar desactivado.")
+                        }
+                        4 -> {
+                            dismiss()
+                            shareCurrentAudio()
+                            return@setOnItemClickListener
+                        }
+                        5 -> {
+                            val profile = s.cycleProfileLive()
+                            s.speak("Perfil $profile.")
+                        }
+                        6 -> s.cycleSeekSeconds()
+                        7 -> s.cycleMinDuration()
+                        8 -> {
+                            startService(
+                                Intent(this, AudioPlaybackService::class.java)
+                                    .setAction(AudioPlaybackService.ACTION_STOP)
+                            )
+                            dismiss()
+                            finish()
+                            return@setOnItemClickListener
+                        }
+                        9 -> {
+                            dismiss()
+                            return@setOnItemClickListener
+                        }
                     }
+                    refreshUi()
+                    refreshDialogItems(alert)
                 }
-                refreshUi()
             }
-            .show()
+            show()
+        }
     }
 
     private fun shareCurrentAudio() {
         val file = service?.getCurrentFile() ?: return
+        if (!file.exists()) {
+            Toast.makeText(this, "Archivo de audio no disponible", Toast.LENGTH_SHORT).show()
+            return
+        }
         val uri: Uri = try {
             FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
         } catch (_: Exception) {
-            Uri.fromFile(file)
+            Toast.makeText(this, "No se pudo preparar el archivo para compartir", Toast.LENGTH_SHORT).show()
+            return
         }
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "audio/*"
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(intent, "Compartir audio"))
+        try {
+            startActivity(Intent.createChooser(intent, "Compartir audio"))
+        } catch (_: Exception) {
+            Toast.makeText(this, "No hay aplicación disponible para compartir", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun requestAudioPermissionIfNeeded() {
