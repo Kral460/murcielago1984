@@ -13,7 +13,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
-import android.speech.RecognizerIntent
 import android.view.Gravity
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -30,7 +29,6 @@ import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -41,7 +39,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingSystemDeletePath: String? = null
 
     private lateinit var tvStatus: TextView
-    private lateinit var btnVoiceTrack: Button
+    private lateinit var btnNext: Button
+    private lateinit var btnPrev: Button
     private lateinit var btnRewind: Button
     private lateinit var btnPlayPause: Button
     private lateinit var btnForward: Button
@@ -70,16 +69,6 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Eliminación cancelada", Toast.LENGTH_SHORT).show()
         }
         refreshUi()
-    }
-
-    private val voiceLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == RESULT_OK) {
-            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-            val heard = matches?.firstOrNull()?.lowercase(Locale.ROOT).orEmpty()
-            handleVoiceCommand(heard)
-        }
     }
 
     private val connection = object : ServiceConnection {
@@ -121,22 +110,18 @@ class MainActivity : AppCompatActivity() {
             setPadding(24, 32, 24, 32)
         }
 
-        val title = TextView(this).apply {
-            text = "Troya Biblioteca"
-            setTextColor(Color.parseColor("#F4F7FA"))
-            textSize = 24f
-            setPadding(0, 0, 0, 12)
-        }
-
         tvStatus = TextView(this).apply {
-            text = "Listo para reproducir"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 16f
+            text = "Biblioteca completa · Listo para reproducir"
+            setTextColor(Color.parseColor("#F4F7FA"))
+            textSize = 20f
             setPadding(0, 0, 0, 24)
         }
 
-        btnVoiceTrack = makeButton("Cambio de pista por voz", "#243444").apply {
-            setOnClickListener { startVoiceCommand() }
+        btnNext = makeButton("Siguiente pista", "#243444").apply {
+            setOnClickListener { service?.nextTrack() }
+        }
+        btnPrev = makeButton("Anterior pista", "#243444").apply {
+            setOnClickListener { service?.previousTrack() }
         }
         btnRewind = makeButton("Retroceder 5 s", "#243444").apply {
             setOnClickListener { service?.seekBackward() }
@@ -157,9 +142,8 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { handleDeleteClick() }
         }
 
-        container.addView(title)
         container.addView(tvStatus)
-        listOf(btnVoiceTrack, btnRewind, btnPlayPause, btnForward, btnAddList, btnMore, btnDelete).forEach {
+        listOf(btnNext, btnPrev, btnRewind, btnPlayPause, btnForward, btnAddList, btnMore, btnDelete).forEach {
             container.addView(it)
         }
 
@@ -197,13 +181,14 @@ class MainActivity : AppCompatActivity() {
         val isPlaying = s.isPlayingNow()
         val activeList = s.getActiveListName()
 
-        tvStatus.text = if (file != null) {
+        val statusText = if (file != null) {
             val scope = if (activeList != null) "Lista: $activeList · " else "Biblioteca completa · "
             "$scope${file.nameWithoutExtension} · Perfil: ${s.getProfileName()}"
         } else {
-            val scope = if (activeList != null) "Lista: $activeList (vacía)" else "Sin audios cargados"
-            scope
+            if (activeList != null) "Lista: $activeList (vacía)" else "Sin audios cargados"
         }
+        tvStatus.text = statusText
+        tvStatus.contentDescription = statusText
 
         btnRewind.text = "Retroceder $seek s"
         btnRewind.contentDescription = "Retroceder $seek segundos"
@@ -211,31 +196,6 @@ class MainActivity : AppCompatActivity() {
         btnForward.contentDescription = "Adelantar $seek segundos"
         btnPlayPause.text = if (isPlaying) "Pausar" else "Reproducir"
         btnPlayPause.contentDescription = if (isPlaying) "Pausar" else "Reproducir"
-    }
-
-    private fun startVoiceCommand() {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-MX")
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Di siguiente o anterior")
-        }
-        try {
-            voiceLauncher.launch(intent)
-        } catch (_: Exception) {
-            Toast.makeText(this, "Reconocimiento de voz no disponible", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun handleVoiceCommand(heard: String) {
-        val s = service ?: return
-        when {
-            heard.contains("siguiente") || heard.contains("adelante") -> s.nextTrack()
-            heard.contains("anterior") || heard.contains("atrás") || heard.contains("atras") -> s.previousTrack()
-            heard.contains("pausa") || heard.contains("detener") -> s.pausePlayback()
-            heard.contains("reproduc") || heard.contains("continuar") -> s.togglePlayPause()
-            else -> Toast.makeText(this, "No reconocido: $heard", Toast.LENGTH_SHORT).show()
-        }
-        refreshUi()
     }
 
     private fun handleDeleteClick() {
