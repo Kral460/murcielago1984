@@ -17,7 +17,6 @@ import android.speech.RecognizerIntent
 import android.view.Gravity
 import android.widget.Button
 import android.widget.EditText
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -50,7 +49,7 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        service?.scanAudios(announce = true)
+        service?.scanAudios(announce = false)
         refreshUi()
     }
 
@@ -71,7 +70,7 @@ class MainActivity : AppCompatActivity() {
             bound = true
             service?.onStateChanged = { runOnUiThread { refreshUi() } }
             if (service?.getPlaylist()?.isEmpty() == true) {
-                service?.scanAudios(announce = true)
+                service?.scanAudios(announce = false)
             }
             refreshUi()
         }
@@ -99,14 +98,14 @@ class MainActivity : AppCompatActivity() {
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.TOP
             setPadding(24, 32, 24, 32)
         }
 
         val title = TextView(this).apply {
             text = "Troya Biblioteca"
             setTextColor(Color.parseColor("#F4F7FA"))
-            textSize = 22f
+            textSize = 24f
             setPadding(0, 0, 0, 12)
         }
 
@@ -115,15 +114,6 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 16f
             setPadding(0, 0, 0, 24)
-        }
-
-        val hScroll = HorizontalScrollView(this).apply {
-            isFillViewport = true
-        }
-
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
         }
 
         btnVoiceTrack = makeButton("Cambio de pista por voz", "#243444").apply {
@@ -148,14 +138,12 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { handleDeleteClick() }
         }
 
-        listOf(btnVoiceTrack, btnRewind, btnPlayPause, btnForward, btnAddList, btnMore, btnDelete).forEach {
-            row.addView(it)
-        }
-
-        hScroll.addView(row)
         container.addView(title)
         container.addView(tvStatus)
-        container.addView(hScroll)
+        listOf(btnVoiceTrack, btnRewind, btnPlayPause, btnForward, btnAddList, btnMore, btnDelete).forEach {
+            container.addView(it)
+        }
+
         root.addView(container)
         setContentView(root)
     }
@@ -173,12 +161,12 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#F4F7FA"))
             background = bg
             isAllCaps = false
-            setPadding(28, 22, 28, 22)
+            setPadding(28, 24, 28, 24)
             val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
-            lp.setMargins(8, 0, 8, 0)
+            lp.setMargins(0, 0, 0, 14)
             layoutParams = lp
         }
     }
