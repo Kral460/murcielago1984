@@ -48,6 +48,7 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     private var playlist: MutableList<File> = mutableListOf()
     private var currentIndex: Int = -1
+    private var activeListName: String? = null
     private var isPlaying: Boolean = false
     private var repeatOne: Boolean = false
     private var shuffleEnabled: Boolean = false
@@ -82,7 +83,7 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun speak(text: String) {
+    fun speak(text: String) {
         if (!ttsReady) {
             pendingTtsMessage = text
             return
@@ -133,6 +134,7 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
             val root = Environment.getExternalStorageDirectory()
             walkAudioFiles(root, found)
         }
+        activeListName = null
         playlist = found.sortedBy { it.name.lowercase(Locale.ROOT) }.toMutableList()
         if (playlist.isNotEmpty() && currentIndex !in playlist.indices) {
             currentIndex = 0
@@ -146,6 +148,23 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
             speak(msg)
         }
         notifyState()
+        return playlist.size
+    }
+
+    fun loadVirtualPlaylist(name: String, paths: List<String>, startPlayback: Boolean = true): Int {
+        val files = paths.map { File(it) }.filter { it.exists() }
+        if (files.isEmpty()) {
+            speak("La lista $name no tiene audios disponibles.")
+            return 0
+        }
+        activeListName = name
+        playlist = files.toMutableList()
+        currentIndex = 0
+        if (startPlayback) {
+            playCurrent()
+        } else {
+            notifyState()
+        }
         return playlist.size
     }
 
@@ -184,6 +203,7 @@ class AudioPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     fun getPlaylist(): List<File> = playlist.toList()
     fun getCurrentFile(): File? = playlist.getOrNull(currentIndex)
+    fun getActiveListName(): String? = activeListName
     fun isPlayingNow(): Boolean = isPlaying
     fun getProfileName(): String = profiles[profileIndex]
     fun getSeekSeconds(): Int = seekSeconds
